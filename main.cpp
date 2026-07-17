@@ -9,6 +9,7 @@
 #include <QDBusReply>
 #include <QDBusVariant>
 #include <QDir>
+#include <QDebug>
 #include <QFile>
 #include <QFrame>
 #include <QGridLayout>
@@ -24,6 +25,8 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScreen>
+#include <QSettings>
+#include <QSlider>
 #include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QTimer>
@@ -31,6 +34,8 @@
 #include <QWidget>
 
 #include <optional>
+
+#include "focus_pen_pro_protocol.hpp"
 
 using BluezInterfaceMap = QMap<QString, QVariantMap>;
 using BluezManagedObjects = QMap<QDBusObjectPath, BluezInterfaceMap>;
@@ -40,6 +45,9 @@ Q_DECLARE_METATYPE(BluezManagedObjects)
 
 static constexpr const char *kDefaultSysfs =
 	"/sys/devices/platform/pmic-glink/pmic_glink.power-supply.0/xiaomi";
+static constexpr const char *kFocusPenProName = "Xiaomi Focus Pen Pro";
+static constexpr const char *kFocusPenCommandUuid =
+	"0000fe11-aa6c-462a-964a-7f2ed5b3e512";
 
 struct BluetoothState {
 	bool serviceAvailable = false;
@@ -49,8 +57,11 @@ struct BluetoothState {
 	bool paired = false;
 	bool trusted = false;
 	bool connected = false;
+	bool servicesResolved = false;
+	bool focusPenPro = false;
 	QString adapterPath;
 	QString devicePath;
+	QString commandPath;
 	QString firmwareRevision;
 	QString softwareRevision;
 };
@@ -79,7 +90,7 @@ static QString decodeGattText(QByteArray value)
 	return QString::fromUtf8(value).trimmed();
 }
 
-static BluetoothState readBluetoothState(const QString &address)
+static BluetoothState readBluetoothState(const std::optional<QString> &address)
 {
 	static const bool registered = []() {
 		qDBusRegisterMetaType<BluezInterfaceMap>();
@@ -112,15 +123,26 @@ static BluetoothState readBluetoothState(const QString &address)
 		const auto device = object.value().constFind(QStringLiteral("org.bluez.Device1"));
 		if (device == object.value().cend())
 			continue;
-		if (device->value(QStringLiteral("Address")).toString().compare(
-				address, Qt::CaseInsensitive) != 0)
-			continue;
+		if (address) {
+			if (device->value(QStringLiteral("Address")).toString().compare(
+					*address, Qt::CaseInsensitive) != 0)
+				continue;
+		} else {
+			const QString name = device->value(QStringLiteral("Name")).toString();
+			if (!name.startsWith(QStringLiteral("Xiaomi Focus Pen")) ||
+				!device->value(QStringLiteral("Connected")).toBool())
+				continue;
+		}
 
 		state.deviceFound = true;
 		state.devicePath = object.key().path();
 		state.paired = device->value(QStringLiteral("Paired")).toBool();
 		state.trusted = device->value(QStringLiteral("Trusted")).toBool();
 		state.connected = device->value(QStringLiteral("Connected")).toBool();
+		state.servicesResolved =
+			device->value(QStringLiteral("ServicesResolved")).toBool();
+		state.focusPenPro = device->value(QStringLiteral("Name")).toString() ==
+			QString::fromUtf8(kFocusPenProName);
 	}
 
 	if (!state.connected || state.devicePath.isEmpty())
@@ -134,7 +156,10 @@ static BluetoothState readBluetoothState(const QString &address)
 		if (characteristic == object.value().cend())
 			continue;
 		const QString uuid = characteristic->value(QStringLiteral("UUID")).toString();
-		if (uuid.compare(QStringLiteral("00002a26-0000-1000-8000-00805f9b34fb"),
+		if (uuid.compare(QString::fromUtf8(kFocusPenCommandUuid),
+				 Qt::CaseInsensitive) == 0) {
+			state.commandPath = object.key().path();
+		} else if (uuid.compare(QStringLiteral("00002a26-0000-1000-8000-00805f9b34fb"),
 				 Qt::CaseInsensitive) == 0) {
 			state.firmwareRevision = decodeGattText(
 				readGattValue(object.key().path(), *characteristic));
@@ -470,7 +495,7 @@ public:
 
 		setWindowTitle(trText("手写笔状态", "Stylus Status"));
 		setWindowIcon(transparentWindowIcon());
-		setFixedSize(500, 600);
+		setFixedSize(500, 720);
 
 		statusDot = new QLabel;
 		statusDot->setFixedSize(12, 12);
@@ -512,6 +537,34 @@ public:
 		addDebugRow(debugLayout, 6, QStringLiteral("refresh_rate"), &refreshRateValue);
 		addDebugRow(debugLayout, 7, QStringLiteral("firmware / software"), &versionValue);
 
+		penSettingsGroup = new QGroupBox(
+			trText("Focus Pen Pro 设置", "Focus Pen Pro Settings"));
+		auto *penSettingsLayout = new QGridLayout(penSettingsGroup);
+		pinchLevelLabel = new QLabel;
+		pinchLevelSlider = new QSlider(Qt::Horizontal);
+		pinchLevelSlider->setRange(1, 5);
+		pinchLevelSlider->setTickInterval(1);
+		pinchLevelSlider->setTickPosition(QSlider::TicksBelow);
+		pinchLevelSlider->setValue(settings.value(
+			QStringLiteral("focusPenPro/pinchLevel"), 3).toInt());
+		penCommandStatus = new QLabel(
+			trText("等待手写笔连接", "Waiting for stylus connection"));
+		penCommandStatus->setObjectName(QStringLiteral("summaryLabel"));
+		penSettingsLayout->addWidget(new QLabel(
+			trText("轻捏触发力度", "Pinch activation force")), 0, 0);
+		penSettingsLayout->addWidget(pinchLevelSlider, 0, 1);
+		penSettingsLayout->addWidget(pinchLevelLabel, 0, 2);
+		penSettingsLayout->addWidget(penCommandStatus, 1, 0, 1, 3);
+		connect(pinchLevelSlider, &QSlider::valueChanged, this,
+			[this](int level) {
+				settings.setValue(
+					QStringLiteral("focusPenPro/pinchLevel"), level);
+				appliedPinchLevel = -1;
+				updatePinchLevelLabel();
+				applyPenSettings();
+			});
+		updatePinchLevelLabel();
+
 		auto *refreshButton = new QPushButton(trText("刷新", "Refresh"));
 		connect(refreshButton, &QPushButton::clicked, this, &PenStatusWindow::refresh);
 
@@ -537,6 +590,7 @@ public:
 		layout->addWidget(summaryLabel);
 		layout->addWidget(batteryPanel);
 		layout->addWidget(warningLabel);
+		layout->addWidget(penSettingsGroup);
 		layout->addWidget(debugGroup);
 
 		trayMenu = new QMenu(this);
@@ -609,6 +663,50 @@ private:
 		const bool dark = isDarkMode();
 		setStyleSheet(makeStyleSheet(dark));
 	}
+
+	void updatePinchLevelLabel()
+	{
+		pinchLevelLabel->setText(QString::number(pinchLevelSlider->value()));
+	}
+
+	bool writePenCommand(const QByteArray &command)
+	{
+		if (penCommandPath.isEmpty())
+			return false;
+		QDBusInterface characteristic(QStringLiteral("org.bluez"), penCommandPath,
+			QStringLiteral("org.bluez.GattCharacteristic1"),
+			QDBusConnection::systemBus());
+		QVariantMap options;
+		options.insert(QStringLiteral("type"), QStringLiteral("command"));
+		const QDBusReply<void> reply = characteristic.call(
+			QStringLiteral("WriteValue"), command, options);
+		if (!reply.isValid())
+			qWarning() << "Focus Pen Pro command failed:" << reply.error();
+		return reply.isValid();
+	}
+
+	void applyPenSettings()
+	{
+		if (!focusPenProConnected || penCommandPath.isEmpty())
+			return;
+		const int level = pinchLevelSlider->value();
+		if (appliedPinchLevel == level)
+			return;
+		const qint64 now = QDateTime::currentMSecsSinceEpoch();
+		if (now < nextPenCommandAttempt)
+			return;
+		if (writePenCommand(focusPenProPinchLevelCommand(level))) {
+			appliedPinchLevel = level;
+			penCommandStatus->setText(trText(
+				"已应用轻捏力度：%1", "Pinch force applied: %1").arg(level));
+		} else {
+			penCommandStatus->setText(trText(
+				"轻捏力度下发失败，将自动重试",
+				"Failed to apply pinch force; retrying automatically"));
+			nextPenCommandAttempt = now + 3000;
+		}
+	}
+
 	void addDebugRow(QGridLayout *layout, int row, const QString &name, QLabel **valueLabel)
 	{
 		auto *nameLabel = new QLabel(name);
@@ -744,8 +842,29 @@ private:
 	{
 		const PenState state = readState();
 		const std::optional<QString> mac = state.macAddress();
-		const BluetoothState bluetooth = mac ? readBluetoothState(*mac) : BluetoothState{};
+		const BluetoothState bluetooth = readBluetoothState(mac);
 		serviceAutoConnect(mac, bluetooth);
+		const QString previousCommandPath = penCommandPath;
+		focusPenProConnected = bluetooth.connected &&
+			bluetooth.servicesResolved && bluetooth.focusPenPro &&
+			!bluetooth.commandPath.isEmpty();
+		penCommandPath = focusPenProConnected
+			? bluetooth.commandPath : QString{};
+		if (penCommandPath != previousCommandPath || !penGattStateLogged) {
+			qInfo() << "Focus Pen Pro GATT state:"
+				<< "connected" << bluetooth.connected
+				<< "resolved" << bluetooth.servicesResolved
+				<< "pro" << bluetooth.focusPenPro
+				<< "command" << bluetooth.commandPath;
+			penGattStateLogged = true;
+			appliedPinchLevel = -1;
+			nextPenCommandAttempt = 0;
+		}
+		if (!focusPenProConnected)
+			penCommandStatus->setText(trText(
+				"等待 Focus Pen Pro 连接",
+				"Waiting for Focus Pen Pro connection"));
+		applyPenSettings();
 		QScreen *screen = QGuiApplication::primaryScreen();
 		const qreal refreshRate = screen ? screen->refreshRate() : 0.0;
 		const bool rateKnown = refreshRate > 1.0;
@@ -918,6 +1037,10 @@ private:
 	QLabel *placeErrValue = nullptr;
 	QProgressBar *batteryBar = nullptr;
 	QGroupBox *debugGroup = nullptr;
+	QGroupBox *penSettingsGroup = nullptr;
+	QLabel *pinchLevelLabel = nullptr;
+	QLabel *penCommandStatus = nullptr;
+	QSlider *pinchLevelSlider = nullptr;
 	QSystemTrayIcon *tray = nullptr;
 	QMenu *trayMenu = nullptr;
 	QAction *showAction = nullptr;
@@ -932,6 +1055,12 @@ private:
 	qint64 autoConnectDeadline = 0;
 	qint64 autoConnectAttemptStarted = 0;
 	qint64 nextBluetoothAction = 0;
+	QSettings settings;
+	QString penCommandPath;
+	int appliedPinchLevel = -1;
+	qint64 nextPenCommandAttempt = 0;
+	bool focusPenProConnected = false;
+	bool penGattStateLogged = false;
 	bool allowQuit = false;
 };
 
@@ -939,6 +1068,7 @@ int main(int argc, char **argv)
 {
 	QApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("xiaomi-pen-status"));
+	app.setOrganizationName(QStringLiteral("xiaomi"));
 	app.setDesktopFileName(QStringLiteral("xiaomi-pen-status"));
 	app.setWindowIcon(appIcon());
 	app.setQuitOnLastWindowClosed(false);

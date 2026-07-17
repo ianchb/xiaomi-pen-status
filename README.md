@@ -23,6 +23,19 @@ Run:
 Closing the window keeps the tray icon running. Use the tray menu to show the
 window again or quit.
 
+When a Xiaomi Focus Pen Pro is connected, the window exposes its five
+pinch-force levels. The selected level is saved and applied again after the
+pen reconnects.
+
+Run the protocol regression test with:
+
+```sh
+cd tests
+qmake6 focus-pen-protocol-test.pro
+make
+./focus-pen-protocol-test
+```
+
 Optional local desktop integration:
 
 ```sh
